@@ -9,8 +9,9 @@ GameAlbum（王者荣耀世界）APD / APT 图片转换工具
   4. PNG -> APT      把缩略图打包成 APT 格式
 
 格式说明（逆向自 NGR/Saved/GameAlbum 下的真实文件）：
-  - APD = 明文头部元数据 + uint32(JPEG长度) + 加密JPEG数据 [+ uint32(PNG长度) + 加密PNG缩略图]
-  - APT = 加密的 PNG 缩略图（400x225）
+  - APD = 明文头部元数据 + uint32(JPEG长度) + 加密JPEG数据
+          [+ uint32(PNG长度) + 加密PNG透明水印层]
+  - APT = 加密的 PNG 缩略图（400x225，RGBA）
   - 加密方式：固定 4 字节密钥循环 XOR（密钥 57 C4 3A 21，数据段起点相位归零）
 
 运行：  python GameAlbum转换工具.py         （图形界面）
@@ -45,10 +46,12 @@ except Exception:
 # ---------------------------------------------------------------- 核心格式
 
 KEY = b"\x57\xC4\x3A\x21"                      # 循环 XOR 密钥
-MAGIC = b"GameAlbumHeader0.5"                   # 格式标识
+MAGIC = b"GameAlbumHeader0.6"                   # 当前格式标识
+LEGACY_MAGIC = b"GameAlbumHeader0.5"           # 兼容读取旧文件
 ENC_JPEG_HEAD = b"\xA8\x1C\xC5\xC1"            # 加密后的 JPEG 头 (FF D8 FF E0 xor KEY)
-TYPE_IMAGE = b"\x0F\x00\x00\x00"               # 图片类型标记
+TYPE_IMAGE = b"\x0F\x00\x00\x00"               # 图片类型标记（同时也是头部字段数 15）
 TAIL_THUMB_SIZE = (400, 225)                   # APT / 尾部缩略图尺寸
+OVERLAY_SIZE = (1394, 784)                     # 0.6 原版透明水印层画布尺寸
 
 
 def xor_xform(data, key=KEY):
@@ -63,6 +66,11 @@ def _u32(v):
     return struct.pack("<I", v)
 
 
+def _read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def _field(text):
     """头部字符串字段：uint32(长度含结尾0) + utf8 + 0x00"""
     if isinstance(text, str):
@@ -74,10 +82,18 @@ def _parse_fields(raw, start=4):
     """解析头部字符串字段序列，返回 (字段列表, 结束偏移)"""
     fields = []
     i = start
+    field_count = None
+    if start == 4 and len(raw) >= 4:
+        declared = struct.unpack("<I", raw[:4])[0]
+        if 0 < declared <= 64:
+            field_count = declared
     while i + 4 <= len(raw):
+        if field_count is not None and len(fields) >= field_count:
+            return fields, i
         l = struct.unpack("<I", raw[i:i + 4])[0]
         i += 4
-        if l == 0 or l > 512 or i + l > len(raw):
+        # 0.6 的第 12 个字段是完整 JSON（样本约 800 字节），不能再用旧的 512 字节上限。
+        if l == 0 or l > 1024 * 1024 or i + l > len(raw):
             return fields, i - 4
         s = raw[i:i + l]
         try:
@@ -91,35 +107,27 @@ def _parse_fields(raw, start=4):
 def build_header(filename, role="", account="", icon="LandmarkIcon",
                  map_name="", share_code=None, jump_type=None):
     """
-    组装 APD 明文头部。
-    icon: 'LandmarkIcon'(简单型) 或 'CreditGotoHomeIcon'(家园拍照型，带分享码/JSON)
+    组装 GameAlbumHeader0.6 明文头部。
+    0.6 始终携带分享码、JSON 与末尾的版本字段；模板打包路径仍会原样复制模板头部。
     """
+    code = share_code or _gen_share_code()
+    jump_type = 85 if jump_type is None else jump_type
     head = bytearray(TYPE_IMAGE)
     head += _u32(len(MAGIC) + 1) + MAGIC + b"\x00"     # 特殊 magic 字段（前缀含结尾 0）
     head += _field(filename)                            # 文件名（不含扩展名）
     head += _field("")                                  # 空
     head += _field(role if role else "未命名")           # 角色/昵称
     head += _field(account if account else "0")         # 账号 ID
-    if icon == "CreditGotoHomeIcon":
-        code = share_code or _gen_share_code()
-        head += _field("家园拍照")                       # 截图类型标签
-        head += _field("CreditGotoHomeIcon")            # 图标类型
-        head += _field("")
-        head += _field("分享码：" + code)
-        head += _field(map_name if map_name else "未知地图")
-        head += _field("1")
-        head += _field(code)
-    else:
-        head += _field("")
-        head += _field("LandmarkIcon")
-        head += _field("")
-        head += _field("")
-        head += _field(map_name if map_name else "未知地图")
-        head += _field("")
-        head += _field("")
-        head += _field("")
-        head += _field("")
-        head += _field("")
+    head += _field("拍照")
+    head += _field(icon if icon else "LandmarkIcon")
+    head += _field("")
+    head += _field("分享码：" + code)
+    head += _field(map_name if map_name else "")
+    head += _field("1")
+    head += _field(code)
+    head += _field(_build_jump_json(filename, code, jump_type))
+    head += _field("10")
+    head += _field("1")
     return bytes(head)
 
 
@@ -213,7 +221,9 @@ def _patch_header_field(raw, idx, new_val):
             if pos + ln > len(raw):
                 raise ValueError("头部字段越界")
             nb = new_val.encode("utf-8")
-            return raw[:pos - 4] + _u32(len(nb)) + nb + raw[pos + ln:]
+            # 所有 GameAlbum 字段长度都包含结尾 NUL；旧版漏写 NUL 会被 0.6 校验判废。
+            field_bytes = nb + b"\x00"
+            return raw[:pos - 4] + _u32(len(field_bytes)) + field_bytes + raw[pos + ln:]
         pos += ln
     raise ValueError("头部字段索引超出")
 
@@ -221,11 +231,9 @@ def _patch_header_field(raw, idx, new_val):
 def make_apd_from_template(template_apd, image_path, out_dir=None, filename=None,
                            quality=100, make_apt=True, add_tail=True):
     """用游戏原生 APD 作模板：完整复制其头部（含真实分享码/JSON/昵称/账号/地图），
-    只替换主图与尾部缩略图，生成新的 APD/APT。游戏内可正常识别、点开清晰。
+    只替换主图并保留透明水印层，生成新的 APD/APT。
     返回 (新APD路径, 新APT路径或None)"""
-    from PIL import Image
-    import io
-    raw = open(template_apd, "rb").read()
+    raw = _read_bytes(template_apd)
     jpos, head_bytes = _locate_jpeg_seg(raw)
     jl = struct.unpack("<I", raw[jpos:jpos + 4])[0]
     old_tail = raw[jpos + 4 + jl:]
@@ -239,21 +247,10 @@ def make_apd_from_template(template_apd, image_path, out_dir=None, filename=None
     # 头部文件名字段[1] 必须与磁盘文件名一致，否则游戏定位不到主图、点开会回退缩略图变糊
     head_bytes = _patch_header_field(head_bytes, 1, filename)
 
-    # APT 缩略图：新图的缩略图（尺寸沿用模板尾部尺寸），供游戏列表显示
-    tail_png_size = None
-    if len(old_tail) >= 4:
-        tl = struct.unpack("<I", old_tail[:4])[0]
-        if 0 < tl <= len(old_tail) - 4:
-            cand = xor_xform(old_tail[4:4 + tl])
-            if cand.startswith(b"\x89PNG"):
-                try:
-                    tail_png_size = Image.open(io.BytesIO(cand)).size
-                except Exception:
-                    pass
-    png = _png_bytes(make_thumbnail(img, size=tail_png_size or TAIL_THUMB_SIZE))
+    # APT 是新主图的列表缩略图；0.6 原版 APT 为 400x225 RGBA。
+    png = _png_bytes(make_thumbnail(img, size=TAIL_THUMB_SIZE))
 
-    # 尾部：与「替换 APD 图片」行为一致——默认保留模板原尾部，只换主图。
-    # （游戏可能校验尾部与内部记录的匹配，换成新缩略图会导致点开回退缩略图变糊）
+    # 0.6 的尾部是带昵称/分享码的透明水印层，不是主图缩略图，必须原样保留。
     new_tail = old_tail
 
     out_dir = out_dir or os.path.dirname(image_path)
@@ -270,7 +267,7 @@ def make_apd_from_template(template_apd, image_path, out_dir=None, filename=None
 
 def parse_apd(path):
     """解析 APD，返回 (头部字段列表, JPEG字节, 尾部PNG字节或None, 尾部加密PNG字节或None)"""
-    raw = open(path, "rb").read()
+    raw = _read_bytes(path)
     fields, _ = _parse_fields(raw)
     jpos, _ = _locate_jpeg_seg(raw)
     jl = struct.unpack("<I", raw[jpos:jpos + 4])[0]
@@ -344,7 +341,7 @@ def apd_to_png(apd_path, out_dir=None, export_tail=True, export_jpg=False):
 
 def apt_to_png(apt_path, out_dir=None, name=None):
     """APT -> PNG（返回输出文件路径）"""
-    raw = open(apt_path, "rb").read()
+    raw = _read_bytes(apt_path)
     dec = xor_xform(raw)
     if not dec.startswith(b"\x89PNG"):
         # 有些 APT 可能内部是 JPEG
@@ -373,12 +370,11 @@ def _image_to_jpeg(image_path, quality=100):
     """打开图片并转为 JPEG 字节。输入本身就是 JPEG 时直接复用原字节（无损）。"""
     from PIL import Image
     import io
-    img = Image.open(image_path)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
+    with Image.open(image_path) as src:
+        img = src.convert("RGB") if src.mode != "RGB" else src.copy()
     ext = os.path.splitext(image_path)[1].lower()
     if ext in (".jpg", ".jpeg"):
-        jpeg = open(image_path, "rb").read()
+        jpeg = _read_bytes(image_path)
     else:
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=quality)
@@ -388,6 +384,8 @@ def _image_to_jpeg(image_path, quality=100):
 
 def _png_bytes(thumb):
     import io
+    if thumb.mode != "RGBA":
+        thumb = thumb.convert("RGBA")
     buf = io.BytesIO()
     thumb.save(buf, "PNG")
     return buf.getvalue()
@@ -410,17 +408,15 @@ def image_to_apd(image_path, out_dir=None, filename=None, role="", account="",
         filename = "{}_{}".format(acct, int(time.time() * 1000))
 
     head = build_header(filename, role=role, account=account,
-                        icon=icon, map_name=map_name, share_code=share_code)
+                        icon=icon, map_name=map_name, share_code=share_code,
+                        jump_type=jump_type)
 
     body = bytearray()
-    if icon == "CreditGotoHomeIcon":
-        js = _build_jump_json(filename, share_code or _gen_share_code(), jump_type)
-        body += _u32(len(js)) + js
     body += _u32(len(jpeg)) + xor_xform(jpeg)
 
-    # 尾部缩略图（LandmarkIcon 型附加）
+    # 0.6 原版在 JPEG 后附带 RGBA 透明水印层；无模板路径生成空白透明层保证结构完整。
     if add_tail:
-        png = _png_bytes(make_thumbnail(img))
+        png = _png_bytes(Image.new("RGBA", OVERLAY_SIZE, (0, 0, 0, 0)))
         body += _u32(len(png)) + xor_xform(png)
 
     apd_path = os.path.join(out_dir, filename + ".APD")
@@ -446,15 +442,14 @@ def replace_apd_image(apd_path, image_path, out_dir=None, quality=100,
       - 头部元数据（账号ID/昵称/地图/图标类型/分享码/JSON）原样保留
       - 文件名不变
       - 只替换 JPEG 主图数据段（更新长度字段）
-      - 尾部：默认原样保留（其他内容不变）；若尾部是可解析的加密 PNG 缩略图
-        且 update_tail=True，则沿用原缩略图尺寸同步换成新图的缩略图
+      - 尾部：0.6 透明水印层始终原样保留；旧格式的不透明尾部缩略图可在 update_tail=True 时更新
       - 若原目录存在同名 APT 且 update_apt，沿用原 APT 尺寸同步更新缩略图
     返回 (新APD路径, 新APT路径或None, 头部字段列表)
     """
     if src_bytes is not None:
         raw = src_bytes
     else:
-        raw = open(apd_path, "rb").read()
+        raw = _read_bytes(apd_path)
     # 可靠定位 JPEG 段：从头部字段结束处按结构核对，避免加密数据里的特征字节伪匹配
     jpos, head_bytes = _locate_jpeg_seg(raw)
     jl = struct.unpack("<I", raw[jpos:jpos + 4])[0]
@@ -466,6 +461,7 @@ def replace_apd_image(apd_path, image_path, out_dir=None, quality=100,
     # 判断尾部是否为"长度+加密PNG"的可解析结构（LandmarkIcon / 家园拍照型一致）
     tail_is_png = False
     tail_png_size = None
+    tail_has_transparency = False
     if len(old_tail) >= 4:
         tl = struct.unpack("<I", old_tail[:4])[0]
         if 0 < tl <= len(old_tail) - 4:
@@ -476,15 +472,18 @@ def replace_apd_image(apd_path, image_path, out_dir=None, quality=100,
                 try:
                     from PIL import Image
                     import io
-                    tail_png_size = Image.open(io.BytesIO(dec_cand)).size
+                    tail_img = Image.open(io.BytesIO(dec_cand))
+                    tail_png_size = tail_img.size
+                    if tail_img.mode == "RGBA":
+                        tail_has_transparency = tail_img.getchannel("A").getextrema()[0] < 255
                 except Exception:
                     tail_png_size = None
 
     jpeg, img = _image_to_jpeg(image_path, quality)
 
     new_tail = old_tail
-    if update_tail and tail_is_png:
-        # 沿用原尾部缩略图的尺寸生成新缩略图
+    if update_tail and tail_is_png and not tail_has_transparency:
+        # 兼容旧格式的不透明尾部缩略图；0.6 的透明水印层则始终原样保留。
         png = _png_bytes(make_thumbnail(img, size=tail_png_size or TAIL_THUMB_SIZE))
         new_tail = _u32(len(png)) + xor_xform(png)
 
@@ -505,7 +504,7 @@ def replace_apd_image(apd_path, image_path, out_dir=None, quality=100,
         try:
             from PIL import Image
             import io
-            apt_dec = xor_xform(open(orig_apt, "rb").read())
+            apt_dec = xor_xform(_read_bytes(orig_apt))
             if apt_dec.startswith(b"\x89PNG"):
                 apt_size = Image.open(io.BytesIO(apt_dec)).size
         except Exception:
@@ -530,23 +529,17 @@ def png_to_apt(png_path_or_bytes, out_dir=None, name=None, keep_size=False):
         src_name = "转换输出"
         src_is_png = img.format == "PNG"
     else:
-        src_bytes = open(png_path_or_bytes, "rb").read()
+        src_bytes = _read_bytes(png_path_or_bytes)
         img = Image.open(io.BytesIO(src_bytes))
         src_name = os.path.splitext(os.path.basename(png_path_or_bytes))[0]
         src_is_png = img.format == "PNG"
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-
-    # 已经是目标尺寸的 PNG：原样使用字节（无损）
-    if src_is_png and (keep_size or img.size == TAIL_THUMB_SIZE):
+    # 已经是目标尺寸的 RGBA PNG：原样使用字节（无损）
+    if src_is_png and img.mode == "RGBA" and (keep_size or img.size == TAIL_THUMB_SIZE):
         png = src_bytes
     else:
         if not keep_size and img.size != TAIL_THUMB_SIZE:
             img = make_thumbnail(img, TAIL_THUMB_SIZE)
-        buf = os.path.join(out_dir or ".", "_tmp_a.png")
-        img.save(buf, "PNG")
-        png = open(buf, "rb").read()
-        os.remove(buf)
+        png = _png_bytes(img)
 
     out_dir = out_dir or os.path.dirname(
         png_path_or_bytes if isinstance(png_path_or_bytes, str) else ".")
@@ -564,16 +557,17 @@ def _cli():
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("apd2jpg", help="APD -> JPG"); a.add_argument("input"); a.add_argument("-o", "--outdir")
     a.add_argument("--png", action="store_true", help="同时输出 PNG 主图")
-    a.add_argument("--no-tail", action="store_true", help="不导出尾部缩略图")
+    a.add_argument("--no-tail", action="store_true", help="不导出 APD 尾部透明水印层")
     f = sub.add_parser("apd2png", help="APD -> PNG"); f.add_argument("input"); f.add_argument("-o", "--outdir")
     f.add_argument("--jpg", action="store_true", help="同时输出 JPG 主图")
-    f.add_argument("--no-tail", action="store_true", help="不导出尾部缩略图")
+    f.add_argument("--no-tail", action="store_true", help="不导出 APD 尾部透明水印层")
     b = sub.add_parser("apt2png", help="APT -> PNG"); b.add_argument("input"); b.add_argument("-o", "--outdir")
     c = sub.add_parser("jpg2apd", help="图片 -> APD"); c.add_argument("input"); c.add_argument("-o", "--outdir")
     c.add_argument("--account", default=""); c.add_argument("--role", default="")
     c.add_argument("--map", default=""); c.add_argument("--icon", default="LandmarkIcon",
                                                          choices=["LandmarkIcon", "CreditGotoHomeIcon"])
-    c.add_argument("--no-apt", action="store_true"); c.add_argument("--no-tail", action="store_true")
+    c.add_argument("--no-apt", action="store_true")
+    c.add_argument("--no-tail", action="store_true", help="不写入透明水印层")
     d = sub.add_parser("png2apt", help="PNG -> APT"); d.add_argument("input"); d.add_argument("-o", "--outdir")
     e = sub.add_parser("replace", help="替换 APD 中的图片（保留原有信息与文件名）")
     e.add_argument("apd"); e.add_argument("image"); e.add_argument("-o", "--outdir")
@@ -1263,7 +1257,7 @@ def _run_gui():
                 else:
                     apd, apt = image_to_apd(f, od, filename=fname, account=var_account.get(), role="", map_name="",
                                             icon="LandmarkIcon",
-                                            make_apt=var_apt.get(), add_tail=False,
+                                            make_apt=var_apt.get(), add_tail=True,
                                             quality=_quality(var_quality5))
                     say("图片→APD  {}  →  {}{}".format(os.path.basename(f), os.path.basename(apd),
                                                        "  + " + os.path.basename(apt) if apt else ""))
@@ -1372,7 +1366,7 @@ def _run_gui():
                 try:
                     from PIL import Image
                     import io as _io
-                    _r = open(apd, "rb").read()
+                    _r = _read_bytes(apd)
                     _pos = _r.find(ENC_JPEG_HEAD)
                     _jl = struct.unpack("<I", _r[_pos - 4:_pos])[0]
                     _im = Image.open(_io.BytesIO(xor_xform(_r[_pos:_pos + _jl])))
@@ -1557,16 +1551,16 @@ def _run_gui():
         if kid == "apd2jpg":
             _opt(1, "同时输出 PNG 主图（默认只出 JPG）", var_png,
                  "解包 APD 时除 JPG 主图外，再额外输出一份 PNG 格式的主图。\n不勾则只输出 JPG。")
-            _opt(2, "导出尾部缩略图（_thumb.png）", var_tail_out,
-                 "额外解出 APD 内部尾部嵌着的小缩略图，保存为 _thumb.png。\n不勾则只解主图。\n如原文件无尾部缩略图则不会导出。")
+            _opt(2, "导出透明水印层（_thumb.png）", var_tail_out,
+                 "额外解出 APD 内部尾部的透明水印层，保存为 _thumb.png。\n不勾则只解主图。\n0.6 原文件的这一层通常不是缩略图。")
             _w_hint = tk.Label(opt_frame, text="提示：转换后的文件输出在所选 APD 所在目录的 「转换输出」子文件夹中。",
                                bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 11))
             _w_hint.grid(row=3, column=0, columnspan=8, sticky="w", padx=2, pady=(8, 0))
         elif kid == "apd2png":
             _opt(1, "同时输出 JPG 主图（默认只出 PNG）", var_jpg,
                  "解包 APD 时除 PNG 主图外，再额外输出一份 JPG 格式的主图。\n不勾则只输出 PNG。")
-            _opt(2, "导出尾部缩略图（_thumb.png）", var_tail_out,
-                 "额外解出 APD 内部尾部嵌着的小缩略图，保存为 _thumb.png。\n不勾则只解主图。\n如原文件无尾部缩略图则不会导出。")
+            _opt(2, "导出透明水印层（_thumb.png）", var_tail_out,
+                 "额外解出 APD 内部尾部的透明水印层，保存为 _thumb.png。\n不勾则只解主图。\n0.6 原文件的这一层通常不是缩略图。")
             _w_hint = tk.Label(opt_frame, text="提示：转换后的文件输出在所选 APD 所在目录的 「转换输出」子文件夹中。",
                                bg=CARD, fg=SUB, font=("Microsoft YaHei UI", 11))
             _w_hint.grid(row=3, column=0, columnspan=8, sticky="w", padx=2, pady=(8, 0))
@@ -2011,7 +2005,7 @@ def _run_gui():
         _tbl(inner, ["格式", "是什么", "说明"],
              [
                 ["APD", "游戏相册主文件",
-                 "记录截图信息（账号/昵称/地图/分享码）+ 加密的全尺寸大图（JPEG 格式）+ 尾部缩略图；用 57 C4 3A 21 循环异或加密，双击显示乱码是正常的，用本工具解包即可。"],
+                 "记录截图信息（账号/昵称/地图/分享码）+ 加密的全尺寸大图（JPEG 格式）+ 透明水印层；0.5/0.6 均使用 57 C4 3A 21 循环异或加密。"],
                 ["APT", "相册缩略图文件",
                  "相册列表里显示的小图，与 APD 同名成对出现，可单独解包或打包。"],
                 ["JPG", "有损压缩图片", "文件小、加载快，适合查看与分享。"],
@@ -2021,8 +2015,8 @@ def _run_gui():
         _hl(inner, "【六大功能一览】", 13, "#F8FAFC", 14, True)
         _tbl(inner, ["功能", "做什么", "使用要点"],
              [
-                ["① APD → JPG", "提取主图，输出 JPG", "可选同时输出 PNG 主图、导出尾部缩略图（_thumb.png）。"],
-                ["② APD → PNG", "提取主图，输出 PNG 无损格式", "可选同时输出 JPG 主图、导出尾部缩略图。"],
+                ["① APD → JPG", "提取主图，输出 JPG", "可选同时输出 PNG 主图、导出透明水印层（_thumb.png）。"],
+                ["② APD → PNG", "提取主图，输出 PNG 无损格式", "可选同时输出 JPG 主图、导出透明水印层。"],
                 ["③ PNG → APT", "把 PNG 打包成缩略图文件", "自动缩放到 400×225（游戏列表小图的标准尺寸）。"],
                 ["④ APT → PNG", "把缩略图文件解成 PNG", "原样输出，不缩放。"],
                 ["⑤ 图片 → APD", "把 JPG/PNG 打包成游戏相册文件",
@@ -2035,7 +2029,7 @@ def _run_gui():
         _tbl(inner, ["所属", "选项", "作用"],
              [
                 ["①②", "同时输出 PNG/JPG 主图", "① 解出的图额外存一份 PNG 无损版；② 同理额外输出一份 JPG。"],
-                ["①②", "导出尾部缩略图（_thumb.png）", "把 APD 尾部内嵌的小图导出为独立 PNG；如原文件无尾部缩略图则不会导出。"],
+                ["①②", "导出透明水印层（_thumb.png）", "把 APD 尾部内嵌的 RGBA 水印层导出为独立 PNG；不会生成列表缩略图（列表缩略图在 APT 中）。"],
                 ["⑤⑥", "图片质量", "打包转 APD 的压缩质量（1-100，默认 100 画质最高）；JPG 源图不受影响（原样无损嵌入）。"],
                 ["⑤", "同时生成 APT 缩略图", "打包 APD 时顺带生成同名 .APT 文件，供相册列表显示。"],
                 ["⑤", "使用原文件名", "生成的 APD/APT 用原图片文件名命名（默认用 账号ID_时间戳）；注意可能影响游戏内识别，请自行实测。"],
